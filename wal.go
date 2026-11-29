@@ -42,6 +42,26 @@ var (
 	ErrCorrupt  = errors.New("wal: corrupt record in sealed segment")
 	ErrTooLarge = errors.New("wal: record too large")
 	ErrNotFound = errors.New("wal: index not in log")
+	// ErrMidCorrupt is returned by Open when the last segment has a bad
+	// record with valid records after it. A crash tears only the end of a
+	// file, so this is damage, and truncating there would throw away
+	// records that were already acknowledged. Set Options.TruncateCorrupt to
+	// cut the segment at the bad record instead.
+	ErrMidCorrupt = errors.New("wal: corrupt record followed by valid records in last segment")
+)
+
+// Hooks a test can replace to inject failures or watch the order of steps.
+var (
+	syncFile = func(f *os.File) error { return f.Sync() }
+	syncDir  = func(dir string) error {
+		d, err := os.Open(dir)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		return d.Sync()
+	}
+	removeFile = os.Remove
 )
 
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
@@ -51,6 +71,9 @@ type Options struct {
 	SegmentSize  int64         // rotate when a segment would exceed this many bytes
 	Sync         SyncPolicy    // default SyncAlways
 	SyncInterval time.Duration // used by SyncInterval, default 50ms
+	// TruncateCorrupt makes Open cut the last segment at a bad record even
+	// when valid records follow it. Off by default: Open returns ErrMidCorrupt.
+	TruncateCorrupt bool
 }
 
 type segment struct {
@@ -70,6 +93,7 @@ type Log struct {
 	next     uint64 // index the next Append gets
 	dirty    bool
 	closed   bool
+	err      error // first write or sync failure; every later call returns it
 	stop     chan struct{}
 	done     chan struct{}
 	repaired int64 // bytes truncated from the tail on open
@@ -106,19 +130,29 @@ func Open(dir string, opts Options) (*Log, error) {
 		l.segs = append(l.segs, segment{first: first, path: filepath.Join(dir, n)})
 	}
 	sort.Slice(l.segs, func(i, j int) bool { return l.segs[i].first < l.segs[j].first })
+	created := false
 	if len(l.segs) == 0 {
 		l.segs = []segment{{first: 0, path: filepath.Join(dir, segName(0))}}
 		l.next = 0
+		created = true
 	} else {
 		last := l.segs[len(l.segs)-1]
-		count, validEnd, total, err := scan(last.path, nil)
+		f, err := os.Open(last.path)
 		if err != nil {
 			return nil, err
 		}
-		l.next = last.first + count
-		l.repaired = total - validEnd
+		res, err := scan(f, -1, nil)
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		if res.validAfterBad && !opts.TruncateCorrupt {
+			return nil, fmt.Errorf("%w: %s at offset %d", ErrMidCorrupt, filepath.Base(last.path), res.validEnd)
+		}
+		l.next = last.first + res.count
+		l.repaired = res.total - res.validEnd
 		if l.repaired > 0 {
-			if err := os.Truncate(last.path, validEnd); err != nil {
+			if err := os.Truncate(last.path, res.validEnd); err != nil {
 				return nil, err
 			}
 		}
@@ -127,6 +161,14 @@ func Open(dir string, opts Options) (*Log, error) {
 	f, err := os.OpenFile(last.path, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
+	}
+	if created {
+		// The new file's directory entry must be durable before any
+		// record in it is acknowledged.
+		if err := syncDir(dir); err != nil {
+			f.Close()
+			return nil, err
+		}
 	}
 	st, err := f.Stat()
 	if err != nil {
@@ -149,49 +191,79 @@ func Open(dir string, opts Options) (*Log, error) {
 // Repaired reports how many tail bytes were discarded when the log was opened.
 func (l *Log) Repaired() int64 { return l.repaired }
 
-// scan walks a segment file. It returns the count of valid records, the byte
-// offset just past the last valid record, and the file size. fn may be nil.
-func scan(path string, fn func(payload []byte) error) (count uint64, validEnd, total int64, err error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	defer f.Close()
+type scanResult struct {
+	count         uint64 // valid records read
+	validEnd      int64  // offset just past the last valid record
+	total         int64  // file size
+	validAfterBad bool   // a bad frame was followed by at least one valid one
+}
+
+// scan walks a segment file from its start. It stops after max records when
+// max >= 0, so a concurrent Append past the end a caller cares about is never
+// read. A payload length is checked against the bytes left in the file before
+// any buffer is sized for it. fn may be nil.
+func scan(f *os.File, max int64, fn func(payload []byte) error) (scanResult, error) {
+	var res scanResult
 	st, err := f.Stat()
 	if err != nil {
-		return 0, 0, 0, err
+		return res, err
 	}
-	total = st.Size()
-	r := bufio.NewReaderSize(f, 64<<10)
+	res.total = st.Size()
+	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, res.total), 64<<10)
 	var hdr [headerSize]byte
 	var buf []byte
-	for {
+	for max < 0 || int64(res.count) < max {
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return count, validEnd, total, nil // EOF or torn header
+			return res, nil // EOF or torn header
 		}
 		n := binary.LittleEndian.Uint32(hdr[0:4])
 		sum := binary.LittleEndian.Uint32(hdr[4:8])
-		if n > MaxRecord {
-			return count, validEnd, total, nil
+		left := res.total - res.validEnd - headerSize
+		if n > MaxRecord || int64(n) > left {
+			return res, nil // length runs past the file: torn, or a bad length
 		}
 		if cap(buf) < int(n) {
 			buf = make([]byte, n)
 		}
 		buf = buf[:n]
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return count, validEnd, total, nil // torn payload
+			return res, nil // torn payload
 		}
 		if checksum(hdr[0:4], buf) != sum {
-			return count, validEnd, total, nil
+			res.validAfterBad = validFrameAt(f, res.validEnd+headerSize+int64(n), res.total)
+			return res, nil
 		}
 		if fn != nil {
 			if err := fn(buf); err != nil {
-				return count, validEnd, total, err
+				return res, err
 			}
 		}
-		count++
-		validEnd += headerSize + int64(n)
+		res.count++
+		res.validEnd += headerSize + int64(n)
 	}
+	return res, nil
+}
+
+// validFrameAt reports whether a complete frame with a good checksum starts
+// at off. It is only asked after a checksum failure whose length field still
+// fit in the file, to tell damage in the middle from a torn end.
+func validFrameAt(f *os.File, off, total int64) bool {
+	var hdr [headerSize]byte
+	if total-off < headerSize {
+		return false
+	}
+	if _, err := f.ReadAt(hdr[:], off); err != nil {
+		return false
+	}
+	n := binary.LittleEndian.Uint32(hdr[0:4])
+	if n == 0 || n > MaxRecord || int64(n) > total-off-headerSize {
+		return false
+	}
+	p := make([]byte, n)
+	if _, err := f.ReadAt(p, off+headerSize); err != nil {
+		return false
+	}
+	return checksum(hdr[0:4], p) == binary.LittleEndian.Uint32(hdr[4:8])
 }
 
 func checksum(lenBytes, payload []byte) uint32 {
@@ -209,6 +281,9 @@ func (l *Log) Append(p []byte) (uint64, error) {
 	if l.closed {
 		return 0, ErrClosed
 	}
+	if l.err != nil {
+		return 0, l.err
+	}
 	frame := int64(headerSize + len(p))
 	if l.size > 0 && l.size+frame > l.opts.SegmentSize {
 		if err := l.rotate(); err != nil {
@@ -219,10 +294,10 @@ func (l *Log) Append(p []byte) (uint64, error) {
 	binary.LittleEndian.PutUint32(hdr[0:4], uint32(len(p)))
 	binary.LittleEndian.PutUint32(hdr[4:8], checksum(hdr[0:4], p))
 	if _, err := l.w.Write(hdr[:]); err != nil {
-		return 0, err
+		return 0, l.fail(err)
 	}
 	if _, err := l.w.Write(p); err != nil {
-		return 0, err
+		return 0, l.fail(err)
 	}
 	l.size += frame
 	idx := l.next
@@ -236,13 +311,27 @@ func (l *Log) Append(p []byte) (uint64, error) {
 	return idx, nil
 }
 
+// fail records the first I/O error. After a failed write or fsync the state
+// of the file is unknown (a failed fsync may have dropped dirty pages that a
+// later fsync then reports as clean), so the log refuses further work rather
+// than acknowledge records that may sit after a hole.
+func (l *Log) fail(err error) error {
+	if l.err == nil {
+		l.err = fmt.Errorf("wal: log failed, reopen to recover: %w", err)
+	}
+	return l.err
+}
+
 func (l *Log) syncLocked() error {
+	if l.err != nil {
+		return l.err
+	}
 	if err := l.w.Flush(); err != nil {
-		return err
+		return l.fail(err)
 	}
 	if l.dirty {
-		if err := l.f.Sync(); err != nil {
-			return err
+		if err := syncFile(l.f); err != nil {
+			return l.fail(err)
 		}
 		l.dirty = false
 	}
@@ -281,27 +370,24 @@ func (l *Log) rotate() error {
 	if err := l.syncLocked(); err != nil {
 		return err
 	}
-	if err := l.f.Close(); err != nil {
-		return err
-	}
 	s := segment{first: l.next, path: filepath.Join(l.dir, segName(l.next))}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o644)
 	if err != nil {
-		return err
+		return l.fail(err)
+	}
+	if err := syncDir(l.dir); err != nil {
+		f.Close()
+		return l.fail(err)
+	}
+	// Only now is the old segment sealed and replaced as the active one.
+	if err := l.f.Close(); err != nil {
+		f.Close()
+		return l.fail(err)
 	}
 	l.segs = append(l.segs, s)
 	l.f, l.size = f, 0
 	l.w = bufio.NewWriterSize(f, 64<<10)
-	return syncDir(l.dir)
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return nil
 }
 
 // FirstIndex is the index of the oldest retained record.
@@ -327,30 +413,60 @@ func (l *Log) Segments() int {
 
 // Replay calls fn for every record with index >= from, in order. Corruption
 // inside a sealed segment returns ErrCorrupt, because only the tail may be torn.
+// The segment files are opened under the lock, so a Compact that runs during
+// the replay can unlink them without breaking it, and each segment is read
+// only up to the record count it had when Replay started, so concurrent
+// Appends are neither seen nor mistaken for corruption.
 func (l *Log) Replay(from uint64, fn func(index uint64, payload []byte) error) error {
 	l.mu.Lock()
 	if l.closed {
 		l.mu.Unlock()
 		return ErrClosed
 	}
-	if err := l.syncLocked(); err != nil {
-		l.mu.Unlock()
-		return err
+	// Reading needs the buffered bytes in the file, not on stable storage.
+	if l.err == nil {
+		if err := l.w.Flush(); err != nil {
+			l.fail(err)
+		}
 	}
-	segs := append([]segment(nil), l.segs...)
-	next := l.next
-	l.mu.Unlock()
-
-	for i, s := range segs {
-		end := next
-		if i+1 < len(segs) {
-			end = segs[i+1].first
+	if l.err != nil {
+		l.mu.Unlock()
+		return l.err
+	}
+	type open struct {
+		seg segment
+		end uint64
+		f   *os.File
+	}
+	var files []open
+	closeAll := func() {
+		for _, o := range files {
+			o.f.Close()
+		}
+	}
+	for i, s := range l.segs {
+		end := l.next
+		if i+1 < len(l.segs) {
+			end = l.segs[i+1].first
 		}
 		if end <= from {
 			continue
 		}
-		idx := s.first
-		count, _, _, err := scan(s.path, func(p []byte) error {
+		f, err := os.Open(s.path)
+		if err != nil {
+			l.mu.Unlock()
+			closeAll()
+			return err
+		}
+		files = append(files, open{s, end, f})
+	}
+	l.mu.Unlock()
+	defer closeAll()
+
+	for _, o := range files {
+		want := o.end - o.seg.first
+		idx := o.seg.first
+		res, err := scan(o.f, int64(want), func(p []byte) error {
 			var e error
 			if idx >= from {
 				e = fn(idx, p)
@@ -361,8 +477,8 @@ func (l *Log) Replay(from uint64, fn func(index uint64, payload []byte) error) e
 		if err != nil {
 			return err
 		}
-		if s.first+count != end {
-			return fmt.Errorf("%w: %s holds %d records, expected %d", ErrCorrupt, filepath.Base(s.path), count, end-s.first)
+		if res.count != want {
+			return fmt.Errorf("%w: %s holds %d records, expected %d", ErrCorrupt, filepath.Base(o.seg.path), res.count, want)
 		}
 	}
 	return nil
@@ -376,15 +492,17 @@ func (l *Log) Compact(index uint64) (int, error) {
 	if l.closed {
 		return 0, ErrClosed
 	}
+	// Oldest first, with a directory sync after each removal. Without the
+	// per-file sync the file system may persist a later unlink before an
+	// earlier one, and a crash then leaves a gap in the middle of the log.
+	// With it, what is on disk after any crash is a contiguous suffix.
 	removed := 0
 	for len(l.segs) > 1 && l.segs[1].first <= index {
-		if err := os.Remove(l.segs[0].path); err != nil {
+		if err := removeFile(l.segs[0].path); err != nil {
 			return removed, err
 		}
 		l.segs = l.segs[1:]
 		removed++
-	}
-	if removed > 0 {
 		if err := syncDir(l.dir); err != nil {
 			return removed, err
 		}
