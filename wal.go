@@ -93,7 +93,9 @@ type Log struct {
 	next     uint64 // index the next Append gets
 	dirty    bool
 	closed   bool
-	err      error // first write or sync failure; every later call returns it
+	err      error     // first write or sync failure; every later call returns it
+	replays  int       // Replay calls in progress
+	doomed   []segment // compacted while a replay ran; unlinked when the last one ends
 	stop     chan struct{}
 	done     chan struct{}
 	repaired int64 // bytes truncated from the tail on open
@@ -433,59 +435,80 @@ func (l *Log) Replay(from uint64, fn func(index uint64, payload []byte) error) e
 		l.mu.Unlock()
 		return l.err
 	}
-	type open struct {
+	type part struct {
 		seg segment
 		end uint64
-		f   *os.File
 	}
-	var files []open
-	closeAll := func() {
-		for _, o := range files {
-			o.f.Close()
-		}
-	}
+	var parts []part
 	for i, s := range l.segs {
 		end := l.next
 		if i+1 < len(l.segs) {
 			end = l.segs[i+1].first
 		}
-		if end <= from {
-			continue
+		if end > from {
+			parts = append(parts, part{s, end})
 		}
-		f, err := os.Open(s.path)
+	}
+	// While replays > 0, Compact drops segments from the log but leaves the
+	// files for the last replay to unlink, so a file is never removed under
+	// a reader. Files are opened one at a time, so a long log does not need
+	// a descriptor per segment.
+	l.replays++
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.replays--
+		if l.replays == 0 {
+			_ = l.unlinkDoomed()
+		}
+		l.mu.Unlock()
+	}()
+
+	for _, p := range parts {
+		want := p.end - p.seg.first
+		idx := p.seg.first
+		f, err := os.Open(p.seg.path)
 		if err != nil {
-			l.mu.Unlock()
-			closeAll()
 			return err
 		}
-		files = append(files, open{s, end, f})
-	}
-	l.mu.Unlock()
-	defer closeAll()
-
-	for _, o := range files {
-		want := o.end - o.seg.first
-		idx := o.seg.first
-		res, err := scan(o.f, int64(want), func(p []byte) error {
+		res, err := scan(f, int64(want), func(b []byte) error {
 			var e error
 			if idx >= from {
-				e = fn(idx, p)
+				e = fn(idx, b)
 			}
 			idx++
 			return e
 		})
+		f.Close()
 		if err != nil {
 			return err
 		}
 		if res.count != want {
-			return fmt.Errorf("%w: %s holds %d records, expected %d", ErrCorrupt, filepath.Base(o.seg.path), res.count, want)
+			return fmt.Errorf("%w: %s holds %d records, expected %d", ErrCorrupt, filepath.Base(p.seg.path), res.count, want)
+		}
+	}
+	return nil
+}
+
+// unlinkDoomed removes segments that Compact dropped while a replay was
+// reading, oldest first with a directory sync after each. mu is held.
+func (l *Log) unlinkDoomed() error {
+	for len(l.doomed) > 0 {
+		if err := removeFile(l.doomed[0].path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		l.doomed = l.doomed[1:]
+		if err := syncDir(l.dir); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
 // Compact deletes whole segments that contain only records below index.
-// The active segment is never removed. It returns the number of files deleted.
+// The active segment is never removed. It returns the number of segments
+// dropped from the log. If a Replay is running, their files are unlinked
+// when the last Replay finishes rather than at once.
 func (l *Log) Compact(index uint64) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -497,6 +520,17 @@ func (l *Log) Compact(index uint64) (int, error) {
 	// earlier one, and a crash then leaves a gap in the middle of the log.
 	// With it, what is on disk after any crash is a contiguous suffix.
 	removed := 0
+	if l.replays > 0 {
+		for len(l.segs) > 1 && l.segs[1].first <= index {
+			l.doomed = append(l.doomed, l.segs[0])
+			l.segs = l.segs[1:]
+			removed++
+		}
+		return removed, nil
+	}
+	if err := l.unlinkDoomed(); err != nil {
+		return 0, err
+	}
 	for len(l.segs) > 1 && l.segs[1].first <= index {
 		if err := removeFile(l.segs[0].path); err != nil {
 			return removed, err

@@ -26,7 +26,7 @@ func TestReplayDuringAppends(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for i := 200; !stop.Load(); i++ {
+		for i := 200; !stop.Load() && i < 20000; i++ {
 			if _, err := l.Append(rec(i)); err != nil {
 				t.Error(err)
 				return
@@ -83,6 +83,11 @@ func TestReplayDuringCompact(t *testing.T) {
 	}
 	if seen != 500 {
 		t.Fatalf("replay saw %d of 500", seen)
+	}
+	// The files the compaction dropped are gone once the replay ended.
+	m, _ := filepath.Glob(filepath.Join(l.dir, "*"+segmentExt))
+	if len(m) != l.Segments() {
+		t.Fatalf("%d files on disk for %d segments", len(m), l.Segments())
 	}
 }
 

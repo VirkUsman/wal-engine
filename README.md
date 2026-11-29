@@ -16,7 +16,7 @@ segment file  00000000000000000000.wal   (name = index of first record)
 - Sealed segments are not repaired. A bad record in one is reported as `ErrCorrupt` by `Replay`, because a crash can only tear the tail, so damage elsewhere is real corruption and should not be silently skipped.
 - Rotation fsyncs the old segment, creates the next one and fsyncs the directory before the old segment is closed. Creating the very first segment also fsyncs the directory.
 - `Compact(index)` deletes whole segments whose records are all below `index`, oldest first, with a directory fsync after each unlink, so what is on disk after a crash at any step is a contiguous suffix of the log. The active segment is never deleted.
-- `Replay` opens the segment files it needs while holding the lock and reads each one only up to the record count it had at that moment. A concurrent `Compact` can unlink them (the open descriptors keep the data readable) and concurrent `Append`s are not seen.
+- `Replay` takes the segment list and record counts under the lock and reads each segment only up to the count it had at that moment, so concurrent `Append`s are not seen. While any replay runs, `Compact` drops segments from the log but leaves their files for the last replay to unlink. Files are opened one at a time.
 - After a failed write or fsync the log refuses every later `Append` and `Sync` with the original error. After a failed fsync the kernel may have dropped the dirty pages and a second fsync can report success, so continuing would acknowledge records that sit after a hole. Reopen to recover.
 
 ### Sync policies
@@ -65,7 +65,7 @@ Each row has a test in `review_test.go`. The first four failed on the code befor
 | What | Why it mattered | Fix |
 |---|---|---|
 | `Replay` read the active segment to its current end, then compared the count with the one it saw at the start | Any `Append` during a replay made it fail with `ErrCorrupt` (measured: `holds 103 records, expected ...`) | Each segment is read only up to its record count at the start |
-| `Replay` copied the segment list, dropped the lock, then opened files by path | A `Compact` in between unlinked a file and the replay failed with "no such file" | Files are opened under the lock; an unlinked file stays readable through its descriptor |
+| `Replay` copied the segment list, dropped the lock, then opened files by path | A `Compact` in between unlinked a file and the replay failed with "no such file" | Compaction during a replay defers the unlinks to the end of the last replay. A first version of this fix opened every segment up front instead, and CI on macOS failed it: a replay over about 250 segments ran out of file descriptors |
 | A bad record in the middle of the last segment truncated the segment there | Acknowledged, fsynced records after it were dropped with no error (the test flipped one byte in record 4 of 10 and `Open` came back with 4 records) | `ErrMidCorrupt`, with `TruncateCorrupt` to opt in |
 | A length field up to 16 MiB in a torn header sized the read buffer | Opening a log with a 108 byte torn tail allocated 15,863,168 bytes | The length is checked against the bytes left in the file first |
 | `Compact` unlinked several segments and synced the directory once | The file system may persist a later unlink before an earlier one, and a crash then leaves a gap that `Replay` reports as corruption | Directory fsync after each unlink |
