@@ -14,7 +14,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: stable
-      - run: gofmt -l . | (! grep .)
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
       - run: go vet ./...
       - run: go test -race -count=1 ./...
       - run: go test -bench . -benchtime=200ms -run xxx
